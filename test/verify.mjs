@@ -518,7 +518,7 @@ test('ticker.tick:未达阈值不摘要', async () => {
 // ── 设置面板:配置存储 / 经验库 / 路由 ─────────────────────
 
 import { loadUserConfig, saveUserConfig, loadRuntimeConfig } from '../lib/memory/config-store.js';
-import { parseExperience, serializeExperience, readExperience, writeExperience } from '../lib/memory/experience.js';
+import { parseExperience, serializeExperience, readCategories, writeCategories } from '../lib/memory/experience.js';
 import { buildState, registerSettingsRoutes } from '../lib/routes.js';
 
 test('config-store:保存/读取与默认值合并', () => {
@@ -552,12 +552,20 @@ test('experience:解析/序列化往返', () => {
   assert.match(out, /1\. 用 flex/);
 });
 
-test('experience:读写文件', () => {
+test('experience:分类文件 + 索引读写', () => {
   const t = tempRoot();
   try {
-    writeExperience(t.paths.root, [{ name: '后端', entries: ['加索引'] }]);
-    assert.match(readExperience(t.paths.root), /# 后端/);
-    assert.equal(parseExperience(readExperience(t.paths.root))[0].entries[0], '加索引');
+    writeCategories(t.paths, [{ name: '后端', entries: ['加索引'] }]);
+    const cats = readCategories(t.paths);
+    assert.equal(cats[0].name, '后端');
+    assert.equal(cats[0].entries[0], '加索引');
+    // 索引文件应被生成且包含分类名与路径
+    const idx = readFileSync(t.paths.experienceIndex, 'utf8');
+    assert.match(idx, /# 后端/);
+    assert.match(idx, /experience\//);
+    // 删除分类后索引同步
+    writeCategories(t.paths, []);
+    assert.equal(readCategories(t.paths).length, 0);
   } finally { t.cleanup(); }
 });
 
@@ -567,7 +575,7 @@ test('buildState:聚合配置/置顶/汇编/事实/经验', () => {
     saveUserConfig(t.paths.root, { autoCompile: true, provider: 'p', model: 'm' });
     replacePinnedMemoryItems(t.paths, ['记住 A']);
     writeCompiledMemory(t.paths, { facts: 'F', today: 'T', week: '', longterm: 'L' });
-    writeExperience(t.paths.root, [{ name: '分类', entries: ['条目'] }]);
+    writeCategories(t.paths, [{ name: '分类', entries: ['条目'] }]);
     const cfg = loadRuntimeConfig(t.paths.root);
     const state = buildState(t.paths, cfg);
     assert.equal(state.config.autoCompile, true);
@@ -589,7 +597,7 @@ test('registerSettingsRoutes:注册 5 条路由,PUT config 热更新运行时对
     const ctx = { inject(_deps, cb) { cb(cctx); } };
     const runtimeConfig = normalizeConfig({});
     registerSettingsRoutes(ctx, t.paths, runtimeConfig);
-    assert.equal(specs.length, 5);
+    assert.equal(specs.length, 6);
     const configRoute = specs.find((s) => s.path === '/api/dsh-hana/config');
     assert.ok(configRoute);
     // 模拟 PUT config
