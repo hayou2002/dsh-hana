@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -597,7 +597,7 @@ test('registerSettingsRoutes:注册 5 条路由,PUT config 热更新运行时对
     const ctx = { inject(_deps, cb) { cb(cctx); } };
     const runtimeConfig = normalizeConfig({});
     registerSettingsRoutes(ctx, t.paths, runtimeConfig);
-    assert.equal(specs.length, 6);
+    assert.equal(specs.length, 11);
     const configRoute = specs.find((s) => s.path === '/api/dsh-hana/config');
     assert.ok(configRoute);
     // 模拟 PUT config
@@ -619,5 +619,86 @@ test('registerSettingsRoutes:PUT pins 替换置顶记忆', async () => {
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.pins.length, 2);
+  } finally { t.cleanup(); }
+});
+
+// ── S3 增量同步引擎 ───────────────────────────────────────
+
+import { createHash } from 'node:crypto';
+import { createSyncEngine, localManifest } from '../lib/sync/engine.js';
+import { signRequest } from '../lib/sync/s3.js';
+
+function memStore() {
+  const m = new Map();
+  return {
+    _m: m,
+    async get(k) { return m.has(k) ? Buffer.from(m.get(k)) : null; },
+    async put(k, b) { m.set(k, Buffer.from(b)); },
+    async head(k) { return m.has(k); },
+  };
+}
+
+test('signRequest:生成合法授权头与 URL', () => {
+  const cfg = { endpoint: 'https://s3.example.com', bucket: 'bk', region: 'us-east-1', accessKey: 'AK', secretKey: 'SK', pathStyle: true };
+  const s = signRequest(cfg, 'PUT', 'hana/objects/abc', Buffer.from('hi'), new Date('2026-11-30T00:00:00Z'));
+  assert.match(s.authorization, /^AWS4-HMAC-SHA256 Credential=AK\/20261130\/us-east-1\/s3\/aws4_request/);
+  assert.match(s.url, /https:\/\/s3\.example\.com\/bk\/hana\/objects\/abc/);
+  assert.equal(s.amzDate, '20261130T000000Z');
+});
+
+test('sync engine:push → 另一设备 pull → 增量覆盖 → 冲突保留 → 删除同步', async () => {
+  const A = tempRoot();
+  const B = tempRoot();
+  const store = memStore();
+  try {
+    mkdirSync(join(A.paths.memoryDir), { recursive: true });
+    writeFileSync(join(A.paths.memoryDir, 'memory.md'), 'A1');
+    mkdirSync(A.paths.cardsDir, { recursive: true });
+    writeFileSync(join(A.paths.cardsDir, 'c1.json'), '{}');
+
+    const ea = createSyncEngine(A.paths, store, 'hana');
+    const eb = createSyncEngine(B.paths, store, 'hana');
+
+    const push1 = await ea.push();
+    assert.equal(push1.uploaded, 2);
+
+    const pull1 = await eb.pull();
+    assert.equal(pull1.written, 2);
+    assert.equal(readFileSync(join(B.paths.memoryDir, 'memory.md'), 'utf8'), 'A1');
+
+    // A 修改并推送,B 本地未改 → 被覆盖
+    writeFileSync(join(A.paths.memoryDir, 'memory.md'), 'A2');
+    await ea.push();
+    await eb.pull();
+    assert.equal(readFileSync(join(B.paths.memoryDir, 'memory.md'), 'utf8'), 'A2');
+
+    // 冲突:B 本地改但未推,A 也改并推 → B 保留本地并另存远端副本
+    writeFileSync(join(B.paths.memoryDir, 'memory.md'), 'B-edit');
+    writeFileSync(join(A.paths.memoryDir, 'memory.md'), 'A3');
+    await ea.push();
+    const conflict = await eb.pull();
+    assert.ok(conflict.conflicts.includes('memory/memory.md'));
+    assert.equal(readFileSync(join(B.paths.memoryDir, 'memory.md'), 'utf8'), 'B-edit');
+
+    // 删除:A 删掉 c1 并推,B 同步删除
+    unlinkSync(join(A.paths.cardsDir, 'c1.json'));
+    await ea.push();
+    const del = await eb.pull();
+    assert.ok(del.deleted >= 1);
+    assert.equal(existsSync(join(B.paths.cardsDir, 'c1.json')), false);
+  } finally { A.cleanup(); B.cleanup(); }
+});
+
+test('localManifest:只跟踪 memory/experience/cards', () => {
+  const t = tempRoot();
+  try {
+    mkdirSync(t.paths.memoryDir, { recursive: true });
+    writeFileSync(join(t.paths.memoryDir, 'memory.md'), 'x');
+    writeFileSync(join(t.paths.root, 'config.json'), '{}');
+    writeCategories(t.paths, [{ name: 'c', entries: ['e'] }]);
+    const m = localManifest(t.paths);
+    assert.ok(m['memory/memory.md']);
+    assert.ok(m['experience.md']);
+    assert.ok(!m['config.json']);
   } finally { t.cleanup(); }
 });

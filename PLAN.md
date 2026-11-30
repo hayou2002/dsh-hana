@@ -83,7 +83,7 @@ dsh-hana/
 | M2 自动编译 | 完成 | 滚动摘要/today/daily/longterm/facts 流水,config 门控(默认关);36 测试 |
 | M3 daily 传送带 | 完成 | 6 天窗口纯装配 + 滚出归档进 longterm |
 | M4 记忆面板 | 完成 | 设置 → Hana 记忆与卡片:记忆/置顶/汇编/事实/经验五页 |
-| M5 交付 | 未开始 | 双语 README、CHANGELOG、打包、截图 |
+| M5 交付 | 进行中 | README/打包待做;设置面板 + 模型自动发现 + S3 同步已完成 |
 
 ### 已验证
 
