@@ -78,10 +78,10 @@ dsh-hana/
 | 里程碑 | 状态 | 说明 |
 | --- | --- | --- |
 | M0 基线 | 完成 | 脚手架、git、24 项自测 |
-| M1 showcard | 核心完成 | 工具 + HTML 包壳 + 卡片存储 + 客户端 hana-card 围栏层(待真实界面确认) |
+| M1 showcard | 完成 | 工具 + 包壳 + 存储 + 客户端 hana-card 围栏层(真实 GUI 已验证可拖动) |
 | M2 记忆 MVP | 核心完成 | 存储/pin/unpin/search/status/系统提示注入;headless 实测跨会话召回成功 |
-| M2 自动编译 | 未开始 | 摘要/每日/长期编译,需要显式 provider/model 与安全闸门 |
-| M3 daily 传送带 | 未开始 | 6 天窗口 + fold 进 longterm |
+| M2 自动编译 | 完成 | 滚动摘要/today/daily/longterm/facts 流水,config 门控(默认关);36 测试 |
+| M3 daily 传送带 | 完成 | 6 天窗口纯装配 + 滚出归档进 longterm |
 | M4 记忆面板 | 未开始 | 设置页/侧栏入口 |
 | M5 交付 | 未开始 | 双语 README、CHANGELOG、打包、截图 |
 
@@ -93,7 +93,7 @@ dsh-hana/
 
 ### 未验证
 
-- 客户端 `hana-card` 围栏在真实桌面 GUI 中的渲染效果(需重启桌面版)。
+- (已解决) 客户端 hana-card 围栏层已在真实桌面 GUI 验证:卡片渲染且可拖动。
 
 ## 里程碑(原始计划)
 

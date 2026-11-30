@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -339,4 +339,172 @@ test('client buildDocument:产出 iframe 可用的完整文档并带高度上报
   const doc = mod.__internals.buildDocument('<h1>x</h1>');
   assert.match(doc, /^<!DOCTYPE html>/);
   assert.match(doc, /hana\.card-resize/);
+});
+
+// ── 自动编译:纯逻辑与 LLM 适配 ───────────────────────────
+
+import { callText } from '../lib/memory/llm.js';
+import {
+  logicalDateOf, buildTodayPrompt, buildDailyPrompt, buildLongtermPrompt, buildFactsPrompt,
+  assembleWeekFromDaily, rollDailyWindow, listDailyDates,
+} from '../lib/memory/compile.js';
+import {
+  readSummary, writeSummary, listSummaries, extractConversationMessages, buildRollingSummaryPrompt,
+} from '../lib/memory/summary.js';
+
+function stubLlm(reply) {
+  return {
+    async prepareCall(cfg) {
+      return {
+        stream(req) {
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: reply };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          })();
+        },
+      };
+    },
+  };
+}
+
+test('callText:未配置 provider/model 直接抛错(不发请求)', async () => {
+  await assert.rejects(() => callText(stubLlm('x'), { model: 'm', prompt: 'hi' }), /provider\/model not configured/);
+  await assert.rejects(() => callText(stubLlm('x'), { provider: 'p', prompt: 'hi' }), /provider\/model not configured/);
+});
+
+test('callText:累积 text-delta 并返回文本', async () => {
+  const text = await callText(stubLlm('你好世界'), { provider: 'p', model: 'm', prompt: 'hi' });
+  assert.equal(text, '你好世界');
+});
+
+test('callText:finish 非 stop 时抛错', async () => {
+  const llm = {
+    async prepareCall() {
+      return { stream() { return (async function* () { yield { type: 'finish', reason: { kind: 'error' } }; })(); } };
+    },
+  };
+  await assert.rejects(() => callText(llm, { provider: 'p', model: 'm', prompt: 'x' }), /finished with error/);
+});
+
+test('逻辑日:凌晨 4 点前算前一天', () => {
+  // 用 UTC 时间模拟:2026-11-30T02:00Z,偏移 0 → 逻辑日 2026-11-29
+  const d = new Date('2026-11-30T02:00:00.000Z');
+  assert.equal(logicalDateOf(d, 0), '2026-11-29');
+  const d2 = new Date('2026-11-30T05:00:00.000Z');
+  assert.equal(logicalDateOf(d2, 0), '2026-11-30');
+});
+
+test('编译 prompt 均包含输入内容', () => {
+  assert.match(buildTodayPrompt([{ summary: '摘要A' }]), /摘要A/);
+  assert.match(buildDailyPrompt('草稿B'), /草稿B/);
+  assert.match(buildLongtermPrompt('旧长期', '新折叠'), /新折叠/);
+  assert.match(buildFactsPrompt('旧事实', [{ summary: '摘要C' }]), /摘要C/);
+});
+
+test('assembleWeekFromDaily:取最近已结束逻辑日、排除今天、倒序补齐', () => {
+  const t = tempRoot();
+  try {
+    for (const d of ['2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27', '2026-11-28', '2026-11-29', '2026-11-30']) {
+      mkdirSync(t.paths.dailyDir, { recursive: true });
+      writeFileSync(join(t.paths.dailyDir, d + '.md'), '内容 ' + d + '\n');
+    }
+    assert.deepEqual(listDailyDates(t.paths), ['2026-11-24','2026-11-25','2026-11-26','2026-11-27','2026-11-28','2026-11-29','2026-11-30']);
+    const week = assembleWeekFromDaily(t.paths, { retain: 3, today: '2026-11-30', maxChars: 4000 });
+    assert.match(week, /2026-11-27/);
+    assert.match(week, /2026-11-28/);
+    assert.match(week, /2026-11-29/);
+    assert.doesNotMatch(week, /2026-11-30/);
+    assert.doesNotMatch(week, /2026-11-26/);
+  } finally { t.cleanup(); }
+});
+
+test('rollDailyWindow:滚出窗口的 daily 折叠并归档', async () => {
+  const t = tempRoot();
+  try {
+    mkdirSync(t.paths.dailyDir, { recursive: true });
+    for (const d of ['2026-11-20','2026-11-21','2026-11-22','2026-11-23','2026-11-24','2026-11-25','2026-11-26','2026-11-27']) {
+      writeFileSync(join(t.paths.dailyDir, d + '.md'), '日记 ' + d + '\n');
+    }
+    const result = await rollDailyWindow(t.paths, {
+      retain: 3, today: '2026-11-30', existingLongterm: '旧长期',
+      llm: stubLlm('合并后的长期记忆'), config: { provider: 'p', model: 'm' },
+    });
+    assert.equal(result.folded, 5);
+    assert.equal(result.longterm, '合并后的长期记忆');
+    assert.equal(listDailyDates(t.paths).length, 3);
+    assert.ok(existsSync(join(t.paths.dailyDir, 'archive', '2026-11-20.md')));
+  } finally { t.cleanup(); }
+});
+
+test('extractConversationMessages:抽取 user/assistant 文本并带 seq', () => {
+  const events = [
+    { type: 'user/message', seq: 3, data: { message: { role: 'user', content: [{ type: 'text', text: '你好' }] } } },
+    { type: 'assistant/message', seq: 5, data: { message: { role: 'assistant', content: [{ type: 'text', text: '在的' }, { type: 'tool-call', name: 'x' }] } } },
+    { type: 'system/message', seq: 1, data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+  ];
+  const msgs = extractConversationMessages(events);
+  assert.equal(msgs.length, 2);
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(msgs[1].text, '在的');
+  assert.equal(msgs[1].seq, 5);
+});
+
+test('session 摘要读写往返与列表', () => {
+  const t = tempRoot();
+  try {
+    writeSummary(t.paths, 'sess1', '摘要正文', 12);
+    const rec = readSummary(t.paths, 'sess1');
+    assert.equal(rec.summary, '摘要正文');
+    assert.equal(rec.cursorSeq, 12);
+    assert.equal(listSummaries(t.paths).length, 1);
+  } finally { t.cleanup(); }
+});
+
+test('滚动摘要 prompt 包含已有摘要与新对话', () => {
+  const p = buildRollingSummaryPrompt('旧摘要', [{ role: 'user', text: '新问题' }]);
+  assert.match(p, /旧摘要/);
+  assert.match(p, /新问题/);
+});
+
+// ── 调度器单次 tick 端到端(stub LLM) ─────────────────────
+
+import { createMemoryTicker } from '../lib/memory/ticker.js';
+import { memoryPaths as mp } from '../lib/memory/paths.js';
+
+test('ticker.tick:摘要 → 今日记忆 全链路(stub LLM)', async () => {
+  const t = tempRoot();
+  try {
+    const llm = {
+      async prepareCall() {
+        return { stream() { return (async function* () { yield { type: 'text-delta', index: 0, text: '## 重要事实\n- x\n## 事情经过\n- y' }; yield { type: 'finish', reason: { kind: 'stop' } }; })(); } };
+      },
+    };
+    const agents = { list: () => [{ session: { header: { id: 'sess-t1' }, eventsSnapshot: [
+      { type: 'user/message', seq: 2, data: { message: { role: 'user', content: [{ type: 'text', text: '你好' }] } } },
+      { type: 'assistant/message', seq: 4, data: { message: { role: 'assistant', content: [{ type: 'text', text: '在' }] } } },
+    ] } }] };
+    const c = { get: (n) => (n === 'agents' ? agents : n === 'llm' ? llm : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 1, dailyWindowDays: 6, memoryEnabled: true }, t.paths);
+    const res = await engine.tick();
+    assert.equal(res.summarized, 1);
+    assert.equal(res.todayCompiled, true);
+    assert.equal(readSummary(t.paths, 'sess-t1').cursorSeq, 4);
+    const md = readFileSync(t.paths.memoryMd, 'utf8');
+    assert.match(md, /## 今天/);
+  } finally { t.cleanup(); }
+});
+
+test('ticker.tick:未达阈值不摘要', async () => {
+  const t = tempRoot();
+  try {
+    const llm = { async prepareCall() { throw new Error('should not call'); } };
+    const agents = { list: () => [{ session: { header: { id: 'sess-t2' }, eventsSnapshot: [
+      { type: 'user/message', seq: 2, data: { message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } } },
+    ] } }] };
+    const c = { get: (n) => (n === 'agents' ? agents : n === 'llm' ? llm : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 10, dailyWindowDays: 6 }, t.paths);
+    const res = await engine.tick();
+    assert.equal(res.summarized, 0);
+    assert.equal(readSummary(t.paths, 'sess-t2'), null);
+  } finally { t.cleanup(); }
 });
