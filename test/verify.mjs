@@ -10,7 +10,7 @@ import { buildCardDocument, sanitizeVarsCss } from '../lib/showcard/document.js'
 import { normalizeConfig, DEFAULT_CONFIG } from '../lib/config.js';
 import { memoryPaths } from '../lib/memory/paths.js';
 import {
-  addPinnedMemoryItem, readPinnedMemoryItems, removePinnedMemoryItems, renderPinnedMarkdown,
+  addPinnedMemoryItem, readPinnedMemoryItems, removePinnedMemoryItems, replacePinnedMemoryItems, renderPinnedMarkdown,
 } from '../lib/memory/pinned.js';
 import {
   assembleMemory, parseMemoryMd, readCompiledMemory, writeCompiledMemory, normalizeSectionBody,
@@ -310,23 +310,29 @@ test('client bundle:loader id 等于包名,导出 apply/inject', () => {
   assert.equal(mod.default, undefined);
 });
 
-test('client apply:注册 hana-card 围栏层并清理调试全局', () => {
+test('client apply:注册 hana-card 围栏层 + 设置分区,并清理调试全局', () => {
   const { loaded, windowStub } = loadClient();
   const ReactStub = { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useRef: () => ({ current: null }) };
   const mod = loaded.factory(() => ReactStub);
 
   const registrations = [];
+  const injected = [];
   let disposed = null;
   const ctx = {
     slots: {
-      inject(name, cb) { assert.equal(name, 'conversation.chat.markdown.fence'); cb(); },
+      inject(name, cb) { injected.push(name); cb(); },
       register(spec, component) { registrations.push({ spec, component }); return () => {}; },
     },
     effect(fn) { disposed = fn(); },
   };
   mod.apply(ctx);
-  assert.equal(registrations.length, 1);
-  assert.equal(registrations[0].spec.key, 'hana-card');
+  assert.deepEqual(injected.sort(), ['conversation.chat.markdown.fence', 'settings.section']);
+  assert.equal(registrations.length, 2);
+  const fence = registrations.find((r) => r.spec.name === 'conversation.chat.markdown.fence');
+  const settings = registrations.find((r) => r.spec.name === 'settings.section');
+  assert.equal(fence.spec.key, 'hana-card');
+  assert.equal(settings.spec.id, 'dsh-hana');
+  assert.equal(typeof settings.spec.label, 'function');
   assert.ok(windowStub.__DSH_HANA__);
   disposed();
   assert.equal(windowStub.__DSH_HANA__, undefined);
@@ -484,7 +490,7 @@ test('ticker.tick:摘要 → 今日记忆 全链路(stub LLM)', async () => {
       { type: 'assistant/message', seq: 4, data: { message: { role: 'assistant', content: [{ type: 'text', text: '在' }] } } },
     ] } }] };
     const c = { get: (n) => (n === 'agents' ? agents : n === 'llm' ? llm : null) };
-    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 1, dailyWindowDays: 6, memoryEnabled: true }, t.paths);
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 1, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
     const res = await engine.tick();
     assert.equal(res.summarized, 1);
     assert.equal(res.todayCompiled, true);
@@ -502,9 +508,108 @@ test('ticker.tick:未达阈值不摘要', async () => {
       { type: 'user/message', seq: 2, data: { message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } } },
     ] } }] };
     const c = { get: (n) => (n === 'agents' ? agents : n === 'llm' ? llm : null) };
-    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 10, dailyWindowDays: 6 }, t.paths);
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 10, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
     const res = await engine.tick();
     assert.equal(res.summarized, 0);
     assert.equal(readSummary(t.paths, 'sess-t2'), null);
+  } finally { t.cleanup(); }
+});
+
+// ── 设置面板:配置存储 / 经验库 / 路由 ─────────────────────
+
+import { loadUserConfig, saveUserConfig, loadRuntimeConfig } from '../lib/memory/config-store.js';
+import { parseExperience, serializeExperience, readExperience, writeExperience } from '../lib/memory/experience.js';
+import { buildState, registerSettingsRoutes } from '../lib/routes.js';
+
+test('config-store:保存/读取与默认值合并', () => {
+  const t = tempRoot();
+  try {
+    const merged = saveUserConfig(t.paths.root, { autoCompile: true, provider: 'magpie', model: 'm1' });
+    assert.equal(merged.autoCompile, true);
+    assert.equal(merged.provider, 'magpie');
+    assert.equal(merged.turnsPerSummary, 10); // 默认保留
+    const raw = loadUserConfig(t.paths.root);
+    assert.equal(raw.provider, 'magpie');
+    const rt = loadRuntimeConfig(t.paths.root);
+    assert.equal(rt.model, 'm1');
+  } finally { t.cleanup(); }
+});
+
+test('config-store:优先级 defaults < config.json < loader-row', () => {
+  // 这里验证 host 的合并写法:normalizeConfig({...user, ...row})
+  const merged = normalizeConfig({ ...{ provider: 'user-p', model: 'user-m' }, ...{ provider: 'row-p' } });
+  assert.equal(merged.provider, 'row-p');
+  assert.equal(merged.model, 'user-m');
+});
+
+test('experience:解析/序列化往返', () => {
+  const raw = '# 前端\n1. 用 flex\n2. 别用 float\n\n# 调试\n1. 先复现\n';
+  const cats = parseExperience(raw);
+  assert.equal(cats.length, 2);
+  assert.deepEqual(cats[0].entries, ['用 flex', '别用 float']);
+  const out = serializeExperience(cats);
+  assert.match(out, /# 前端/);
+  assert.match(out, /1\. 用 flex/);
+});
+
+test('experience:读写文件', () => {
+  const t = tempRoot();
+  try {
+    writeExperience(t.paths.root, [{ name: '后端', entries: ['加索引'] }]);
+    assert.match(readExperience(t.paths.root), /# 后端/);
+    assert.equal(parseExperience(readExperience(t.paths.root))[0].entries[0], '加索引');
+  } finally { t.cleanup(); }
+});
+
+test('buildState:聚合配置/置顶/汇编/事实/经验', () => {
+  const t = tempRoot();
+  try {
+    saveUserConfig(t.paths.root, { autoCompile: true, provider: 'p', model: 'm' });
+    replacePinnedMemoryItems(t.paths, ['记住 A']);
+    writeCompiledMemory(t.paths, { facts: 'F', today: 'T', week: '', longterm: 'L' });
+    writeExperience(t.paths.root, [{ name: '分类', entries: ['条目'] }]);
+    const cfg = loadRuntimeConfig(t.paths.root);
+    const state = buildState(t.paths, cfg);
+    assert.equal(state.config.autoCompile, true);
+    assert.equal(state.pins.length, 1);
+    assert.equal(state.memory.facts, 'F');
+    assert.equal(state.experience[0].name, '分类');
+    assert.ok(state.facts && typeof state.facts.count === 'number');
+  } finally { t.cleanup(); }
+});
+
+test('registerSettingsRoutes:注册 5 条路由,PUT config 热更新运行时对象', async () => {
+  const t = tempRoot();
+  try {
+    const specs = [];
+    const cctx = {
+      connection: { fetch: { register(spec) { specs.push(spec); return () => {}; } } },
+      effect(fn) { return fn(); },
+    };
+    const ctx = { inject(_deps, cb) { cb(cctx); } };
+    const runtimeConfig = normalizeConfig({});
+    registerSettingsRoutes(ctx, t.paths, runtimeConfig);
+    assert.equal(specs.length, 5);
+    const configRoute = specs.find((s) => s.path === '/api/dsh-hana/config');
+    assert.ok(configRoute);
+    // 模拟 PUT config
+    const res = await configRoute.fetch({ json: async () => ({ autoCompile: true, provider: 'p', model: 'm' }) });
+    assert.equal(res.status, 200);
+    assert.equal(runtimeConfig.autoCompile, true);
+    assert.equal(runtimeConfig.provider, 'p');
+  } finally { t.cleanup(); }
+});
+
+test('registerSettingsRoutes:PUT pins 替换置顶记忆', async () => {
+  const t = tempRoot();
+  try {
+    const specs = [];
+    const cctx = { connection: { fetch: { register(s) { specs.push(s); return () => {}; } } }, effect(fn) { return fn(); } };
+    registerSettingsRoutes({ inject(_d, cb) { cb(cctx); } }, t.paths, normalizeConfig({}));
+    const pinsRoute = specs.find((s) => s.path === '/api/dsh-hana/pins');
+    const res = await pinsRoute.fetch({ json: async () => ({ items: ['X', 'Y'] }) });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.pins.length, 2);
   } finally { t.cleanup(); }
 });

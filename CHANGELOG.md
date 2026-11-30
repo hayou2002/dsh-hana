@@ -12,7 +12,9 @@
 - showcard:show_card / hana_card_guide 工具、服务端 HTML 包壳、卡片持久化,
   以及客户端 conversation.chat.markdown.fence 的 hana-card 渲染层。
 - 自动编译(config 门控,默认关):会话滚动摘要 → 今日 → 每日 → 周装配 → 长期 → 事实。
-- 自测:36 项 node --test,覆盖存储、装配、检索、工具形状、宿主装配与客户端 bundle。
+- 统一设置面板(设置 → Hana 记忆与卡片):记忆开关 / 自动编译 / provider·model / 阈值 / 置顶 / 汇编记忆 / 事实 / 经验。
+- 宿主设置路由 /api/dsh-hana/*,同源 fetch;配置保存热更新,无需重启。
+- 自测:43 项 node --test,覆盖存储、装配、检索、工具形状、宿主装配与客户端 bundle。
 
 ### 已知限制
 

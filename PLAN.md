@@ -82,7 +82,7 @@ dsh-hana/
 | M2 记忆 MVP | 核心完成 | 存储/pin/unpin/search/status/系统提示注入;headless 实测跨会话召回成功 |
 | M2 自动编译 | 完成 | 滚动摘要/today/daily/longterm/facts 流水,config 门控(默认关);36 测试 |
 | M3 daily 传送带 | 完成 | 6 天窗口纯装配 + 滚出归档进 longterm |
-| M4 记忆面板 | 未开始 | 设置页/侧栏入口 |
+| M4 记忆面板 | 完成 | 设置 → Hana 记忆与卡片:记忆/置顶/汇编/事实/经验五页 |
 | M5 交付 | 未开始 | 双语 README、CHANGELOG、打包、截图 |
 
 ### 已验证
