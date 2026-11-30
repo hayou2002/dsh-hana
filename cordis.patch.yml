@@ -1,0 +1,8 @@
+# dsh-hana — host row.
+#
+# This row makes the package an ENABLED Loader entry, which is what lets the
+# host publish exports["./client"] as a browser module and run lib/index.js.
+# Keep the id stable: it is also the settings namespace (ctx.configForms.get('dsh-hana')).
+- insert:
+    - id: dsh-hana
+      name: dsh-hana
