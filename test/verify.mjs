@@ -586,39 +586,57 @@ test('buildState:聚合配置/置顶/汇编/事实/经验', () => {
   } finally { t.cleanup(); }
 });
 
-test('registerSettingsRoutes:注册 5 条路由,PUT config 热更新运行时对象', async () => {
+function fakeCctx() {
+  let spec = null;
+  const cctx = {
+    webServer: { register(s) { spec = s; return () => {}; } },
+    get(name) {
+      if (name === 'connection') return { admit: () => ({ peer: { principal: { kind: 'owner' } } }) };
+      if (name === 'llm') return { listProviders: () => [{ id: 'magpie', displayName: 'Magpie' }], listModels: async () => [{ id: 'group/deepseek-v4.1-flash', name: 'flash' }] };
+      return null;
+    },
+    effect(fn) { return fn(); },
+  };
+  return { cctx, getSpec: () => spec };
+}
+async function callRoute(spec, method, sub, body) {
+  const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+  const req = { method, url: '/api/dsh-hana' + sub, [Symbol.asyncIterator]: async function* () { if (payload) yield payload; } };
+  const res = { _code: 0, _body: '', writeHead(c) { this._code = c; }, end(s) { this._body = s; } };
+  await spec.handler(req, res);
+  return { code: res._code, body: res._body ? JSON.parse(res._body) : null };
+}
+
+test('webServer 路由:prefix 注册 + GET state + PUT config + GET models', async () => {
   const t = tempRoot();
   try {
-    const specs = [];
-    const cctx = {
-      connection: { fetch: { register(spec) { specs.push(spec); return () => {}; } } },
-      effect(fn) { return fn(); },
-    };
-    const ctx = { inject(_deps, cb) { cb(cctx); } };
+    const { cctx, getSpec } = fakeCctx();
     const runtimeConfig = normalizeConfig({});
-    registerSettingsRoutes(ctx, t.paths, runtimeConfig);
-    assert.equal(specs.length, 11);
-    const configRoute = specs.find((s) => s.path === '/api/dsh-hana/config');
-    assert.ok(configRoute);
-    // 模拟 PUT config
-    const res = await configRoute.fetch({ json: async () => ({ autoCompile: true, provider: 'p', model: 'm' }) });
-    assert.equal(res.status, 200);
+    registerSettingsRoutes({ inject(_d, cb) { cb(cctx); } }, t.paths, runtimeConfig);
+    const spec = getSpec();
+    assert.equal(spec.kind, 'prefix');
+    assert.equal(spec.path, '/api/dsh-hana');
+    const state = await callRoute(spec, 'GET', '/state');
+    assert.equal(state.code, 200);
+    assert.ok(state.body.config);
+    const cfg = await callRoute(spec, 'PUT', '/config', { autoCompile: true, provider: 'p', model: 'm' });
+    assert.equal(cfg.code, 200);
     assert.equal(runtimeConfig.autoCompile, true);
-    assert.equal(runtimeConfig.provider, 'p');
+    const models = await callRoute(spec, 'GET', '/models');
+    assert.equal(models.code, 200);
+    assert.equal(models.body.providers[0].id, 'magpie');
+    assert.equal(models.body.providers[0].models[0].id, 'group/deepseek-v4.1-flash');
   } finally { t.cleanup(); }
 });
 
-test('registerSettingsRoutes:PUT pins 替换置顶记忆', async () => {
+test('webServer 路由:PUT pins 替换置顶', async () => {
   const t = tempRoot();
   try {
-    const specs = [];
-    const cctx = { connection: { fetch: { register(s) { specs.push(s); return () => {}; } } }, effect(fn) { return fn(); } };
+    const { cctx, getSpec } = fakeCctx();
     registerSettingsRoutes({ inject(_d, cb) { cb(cctx); } }, t.paths, normalizeConfig({}));
-    const pinsRoute = specs.find((s) => s.path === '/api/dsh-hana/pins');
-    const res = await pinsRoute.fetch({ json: async () => ({ items: ['X', 'Y'] }) });
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    assert.equal(body.pins.length, 2);
+    const r = await callRoute(getSpec(), 'PUT', '/pins', { items: ['X', 'Y'] });
+    assert.equal(r.code, 200);
+    assert.equal(r.body.pins.length, 2);
   } finally { t.cleanup(); }
 });
 
