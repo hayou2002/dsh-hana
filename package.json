@@ -1,6 +1,6 @@
 {
   "name": "dsh-hana",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "dshDev": "v3",
   "description": "hana经验与记忆：移植自 OpenHanako 的分层长期记忆 + 经验库（recall/record_experience 工具）；showcard 卡片已拆到独立插件 dsh-hana-cards。",
   "icon": "./icon.svg",

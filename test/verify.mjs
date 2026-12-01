@@ -6,7 +6,6 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import vm from 'node:vm';
 
-import { buildCardDocument, sanitizeVarsCss } from '../lib/showcard/document.js';
 import { normalizeConfig, DEFAULT_CONFIG } from '../lib/config.js';
 import { memoryPaths } from '../lib/memory/paths.js';
 import {
@@ -17,9 +16,6 @@ import {
 } from '../lib/memory/store.js';
 import { addFacts, searchFacts, replaceFactsForSession, loadFacts } from '../lib/memory/facts.js';
 import { buildMemoryPromptText, buildExperiencePromptText } from '../lib/memory/prompt.js';
-import { saveCard, readCard, listCards, isValidCardId } from '../lib/showcard/cards.js';
-import { createShowCardTool } from '../lib/showcard/tool.js';
-import { createCardGuideTool } from '../lib/showcard/guide.js';
 import { createMemoryTools } from '../lib/memory/tools.js';
 import { registerHost } from '../lib/host.js';
 import * as host from '../lib/index.js';
@@ -189,43 +185,6 @@ test('记忆工具:四个工具形状正确并能执行', async () => {
   } finally { t.cleanup(); }
 });
 
-test('show_card 工具:保存卡片并在 render 中给出 hana-card 围栏', async () => {
-  const t = tempRoot();
-  try {
-    const tool = createShowCardTool(t.paths);
-    assert.equal(tool.name, 'show_card');
-    const value = await tool.execute({ title: 'demo', code: '<h2>Hi</h2>' });
-    assert.match(value.cardId, /^c_/);
-    const rendered = tool.output.render({}, value);
-    const joined = rendered.map((b) => b.text).join('');
-    assert.match(joined, /```hana-card/);
-    assert.match(joined, /<h2>Hi<\/h2>/);
-    assert.ok(readCard(t.paths, value.cardId));
-    assert.equal(listCards(t.paths).length, 1);
-  } finally { t.cleanup(); }
-});
-
-test('show_card 工具:空 code 抛错', async () => {
-  const t = tempRoot();
-  try {
-    const tool = createShowCardTool(t.paths);
-    await assert.rejects(() => tool.execute({ title: 'x', code: '  ' }), /non-empty code/);
-  } finally { t.cleanup(); }
-});
-
-test('card_guide 工具:返回手册正文', async () => {
-  const tool = createCardGuideTool();
-  const value = await tool.execute({});
-  assert.match(value.handbook, /Interactive Card Design Handbook/);
-  assert.match(value.handbook, /--accent/);
-});
-
-test('卡片 id 校验与路径穿越防护', () => {
-  assert.equal(isValidCardId('c_abc_0_z9'), true);
-  assert.equal(isValidCardId('../evil'), false);
-  assert.equal(isValidCardId('a/b'), false);
-});
-
 // ── 宿主装配 ─────────────────────────────────────────────
 
 test('registerHost:注册记忆与卡片工具,并挂系统提示段', () => {
@@ -270,28 +229,9 @@ test('registerHost:关闭开关时不注册对应工具', () => {
     effect(fn) { return fn(); },
   };
   const ctx = { inject(_deps, cb) { cb(scoped); } };
-  registerHost(ctx, { showcardEnabled: false, memoryEnabled: false, experienceEnabled: false });
+  registerHost(ctx, { memoryEnabled: false, experienceEnabled: false });
   assert.deepEqual(registered, []);
   assert.deepEqual(sections, []);
-});
-
-// ── 卡片包壳 ─────────────────────────────────────────────
-
-test('card-document 包壳:包裹宿主标签、注入 code、带高度上报', () => {
-  const html = buildCardDocument({ code: '<h2>Hello</h2>', varsCss: '--accent: #123456;', title: 'Demo' });
-  assert.match(html, /^<!DOCTYPE html>/);
-  assert.match(html, /<title>Demo<\/title>/);
-  assert.match(html, /--accent: #123456;/);
-  assert.match(html, /<h2>Hello<\/h2>/);
-  assert.match(html, /hana\.card-resize/);
-  assert.match(html, /hana\.card-ping/);
-  assert.match(html, /ResizeObserver/);
-});
-
-test('card-document 包壳:变量串里的尖括号被剥掉,不能逃逸 style', () => {
-  const html = buildCardDocument({ code: 'x', varsCss: '</style><script>evil</script>' });
-  assert.equal(sanitizeVarsCss('</style>'), '/style');
-  assert.ok(!html.includes('</style><script>evil'));
 });
 
 // ── 客户端 bundle ───────────────────────────────────────
@@ -316,38 +256,25 @@ test('client bundle:loader id 等于包名,导出 apply/inject', () => {
   assert.equal(mod.default, undefined);
 });
 
-test('client apply:注册记忆与清理设置分区(不注册围栏),并清理调试全局', () => {
-  const { loaded, windowStub } = loadClient();
+test('client apply:注册记忆与清理设置分区,不注册围栏', () => {
+  const { loaded } = loadClient();
   const ReactStub = { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useRef: () => ({ current: null }) };
   const mod = loaded.factory(() => ReactStub);
 
   const registrations = [];
   const injected = [];
-  let disposed = null;
   const ctx = {
     slots: {
       inject(name, cb) { injected.push(name); cb(); },
       register(spec, component) { registrations.push({ spec, component }); return () => {}; },
     },
-    effect(fn) { disposed = fn(); },
+    effect(fn) { fn(); },
   };
   mod.apply(ctx);
   assert.ok(injected.length >= 1 && injected.every((n) => n === 'settings.section'));
   const ids = registrations.map((r) => r.spec.id).sort();
-  assert.ok(ids.includes('dsh-hana'));
+  assert.deepEqual(ids, ['dsh-cleanup', 'dsh-hana']);
   assert.ok(!registrations.some((r) => r.spec.name === 'conversation.chat.markdown.fence'));
-  assert.ok(windowStub.__DSH_HANA__);
-  disposed();
-  assert.equal(windowStub.__DSH_HANA__, undefined);
-});
-
-test('client buildDocument:产出 iframe 可用的完整文档并带高度上报', () => {
-  const { loaded } = loadClient();
-  const ReactStub = { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useRef: () => ({ current: null }) };
-  const mod = loaded.factory(() => ReactStub);
-  const doc = mod.__internals.buildDocument('<h1>x</h1>');
-  assert.match(doc, /^<!DOCTYPE html>/);
-  assert.match(doc, /hana\.card-resize/);
 });
 
 // ── 自动编译:纯逻辑与 LLM 适配 ───────────────────────────

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.9 — 移除卡片拆分后的遗留代码
+
+### 清理
+
+- 删除 `lib/showcard/`：`buildDocument` / `CardFence` 围栏渲染、`show_card` 与 `hana_card_guide` 工具、卡片存储与手册。这些能力已完全由独立插件 `dsh-hana-cards` 提供，本插件自 0.1.6 起就不再注册围栏，只剩死代码。
+- 删除 `showcardEnabled`、`cardMaxHeight` 两个兼容配置项，以及客户端写入的 `__DSH_HANA__` 调试标记。
+- 客户端 `VERSION` 与包版本对齐；面板引导文案去掉「内联交互卡片」。
+- 测试从 73 项精简到 66 项（卡片用例随代码移走），记忆 / 清理 / 同步用例全部通过。
+
 ## 0.1.8 — 自动编译真正生效(宿主 timer 服务 + 即时补跑 + 心跳)
 
 ### 修复
