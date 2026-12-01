@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Hana 记忆与卡片 (dsh-hana)",
-    "description": "移植自 OpenHanako 的分层长期记忆与内联交互卡片。"
+    "title": "hana经验与记忆 (dsh-hana)",
+    "description": "移植自 OpenHanako 的分层长期记忆（原 hana 经验与卡片）。"
   }
 }

@@ -16,13 +16,14 @@ import {
   assembleMemory, parseMemoryMd, readCompiledMemory, writeCompiledMemory, normalizeSectionBody,
 } from '../lib/memory/store.js';
 import { addFacts, searchFacts, replaceFactsForSession, loadFacts } from '../lib/memory/facts.js';
-import { buildMemoryPromptText } from '../lib/memory/prompt.js';
+import { buildMemoryPromptText, buildExperiencePromptText } from '../lib/memory/prompt.js';
 import { saveCard, readCard, listCards, isValidCardId } from '../lib/showcard/cards.js';
 import { createShowCardTool } from '../lib/showcard/tool.js';
 import { createCardGuideTool } from '../lib/showcard/guide.js';
 import { createMemoryTools } from '../lib/memory/tools.js';
 import { registerHost } from '../lib/host.js';
 import * as host from '../lib/index.js';
+import { normalizeCleanupConfig, DEFAULT_CLEANUP_CONFIG } from '../lib/cleanup/config.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = join(here, '..');
@@ -240,14 +241,19 @@ test('registerHost:注册记忆与卡片工具,并挂系统提示段', () => {
       effect(fn) { return fn(); },
     };
     const ctx = { inject(_deps, cb) { cb(scoped); } };
-    registerHost(ctx, { showcardEnabled: true, memoryEnabled: true });
+    registerHost(ctx, { memoryEnabled: true });
     assert.ok(registered.includes('pin_memory'));
-    assert.ok(registered.includes('show_card'));
-    assert.ok(registered.includes('hana_card_guide'));
-    assert.equal(sections.length, 1);
-    assert.equal(sections[0].name, 'dsh-hana-memory');
-    assert.equal(typeof sections[0].text, 'function');
-    assert.equal(sections[0].text(), '');
+    assert.ok(registered.includes('recall_experience'));
+    assert.ok(registered.includes('record_experience'));
+    assert.ok(!registered.includes('show_card'));
+    assert.ok(!registered.includes('hana_card_guide'));
+    const names = sections.map((s) => s.name).sort();
+    assert.deepEqual(names, ['dsh-hana-experience', 'dsh-hana-memory']);
+    const memSection = sections.find((s) => s.name === 'dsh-hana-memory');
+    assert.equal(memSection.text(), '');
+    const expSection = sections.find((s) => s.name === 'dsh-hana-experience');
+    assert.equal(typeof expSection.text, 'function');
+    assert.match(expSection.text(), /经验库使用规则/);
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = previous;
@@ -264,7 +270,7 @@ test('registerHost:关闭开关时不注册对应工具', () => {
     effect(fn) { return fn(); },
   };
   const ctx = { inject(_deps, cb) { cb(scoped); } };
-  registerHost(ctx, { showcardEnabled: false, memoryEnabled: false });
+  registerHost(ctx, { showcardEnabled: false, memoryEnabled: false, experienceEnabled: false });
   assert.deepEqual(registered, []);
   assert.deepEqual(sections, []);
 });
@@ -310,7 +316,7 @@ test('client bundle:loader id 等于包名,导出 apply/inject', () => {
   assert.equal(mod.default, undefined);
 });
 
-test('client apply:注册 hana-card 围栏层 + 设置分区,并清理调试全局', () => {
+test('client apply:注册记忆与清理设置分区(不注册围栏),并清理调试全局', () => {
   const { loaded, windowStub } = loadClient();
   const ReactStub = { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useMemo: (f) => f(), useRef: () => ({ current: null }) };
   const mod = loaded.factory(() => ReactStub);
@@ -326,13 +332,10 @@ test('client apply:注册 hana-card 围栏层 + 设置分区,并清理调试全�
     effect(fn) { disposed = fn(); },
   };
   mod.apply(ctx);
-  assert.deepEqual(injected.sort(), ['conversation.chat.markdown.fence', 'settings.section']);
-  assert.equal(registrations.length, 2);
-  const fence = registrations.find((r) => r.spec.name === 'conversation.chat.markdown.fence');
-  const settings = registrations.find((r) => r.spec.name === 'settings.section');
-  assert.equal(fence.spec.key, 'hana-card');
-  assert.equal(settings.spec.id, 'dsh-hana');
-  assert.equal(typeof settings.spec.label, 'function');
+  assert.ok(injected.length >= 1 && injected.every((n) => n === 'settings.section'));
+  const ids = registrations.map((r) => r.spec.id).sort();
+  assert.ok(ids.includes('dsh-hana'));
+  assert.ok(!registrations.some((r) => r.spec.name === 'conversation.chat.markdown.fence'));
   assert.ok(windowStub.__DSH_HANA__);
   disposed();
   assert.equal(windowStub.__DSH_HANA__, undefined);
@@ -474,7 +477,7 @@ test('滚动摘要 prompt 包含已有摘要与新对话', () => {
 
 // ── 调度器单次 tick 端到端(stub LLM) ─────────────────────
 
-import { createMemoryTicker } from '../lib/memory/ticker.js';
+import { createMemoryTicker, startMemoryTicker } from '../lib/memory/ticker.js';
 import { memoryPaths as mp } from '../lib/memory/paths.js';
 
 test('ticker.tick:摘要 → 今日记忆 全链路(stub LLM)', async () => {
@@ -518,7 +521,8 @@ test('ticker.tick:未达阈值不摘要', async () => {
 // ── 设置面板:配置存储 / 经验库 / 路由 ─────────────────────
 
 import { loadUserConfig, saveUserConfig, loadRuntimeConfig } from '../lib/memory/config-store.js';
-import { parseExperience, serializeExperience, readCategories, writeCategories } from '../lib/memory/experience.js';
+import { parseExperience, serializeExperience, readCategories, writeCategories, recordExperienceEntry, readExperienceIndex, findExperienceCategory } from '../lib/memory/experience.js';
+import { createExperienceTools } from '../lib/memory/experience-tools.js';
 import { buildState, registerSettingsRoutes } from '../lib/routes.js';
 
 test('config-store:保存/读取与默认值合并', () => {
@@ -644,7 +648,7 @@ test('webServer 路由:PUT pins 替换置顶', async () => {
 
 import { createHash } from 'node:crypto';
 import { createSyncEngine, localManifest } from '../lib/sync/engine.js';
-import { signRequest } from '../lib/sync/s3.js';
+import { signRequest, createS3Store } from '../lib/sync/s3.js';
 
 function memStore() {
   const m = new Map();
@@ -719,4 +723,343 @@ test('localManifest:只跟踪 memory/experience/cards', () => {
     assert.ok(m['experience.md']);
     assert.ok(!m['config.json']);
   } finally { t.cleanup(); }
+});
+
+// ── 调度器:事件驱动 / snapshotEvents / 每日基线(新增) ─────────────
+
+import { readSessionEvents, sessionIdOf, shiftLogicalDate } from '../lib/memory/ticker.js';
+
+test('ticker:优先使用公开的 session.snapshotEvents()', async () => {
+  const t = tempRoot();
+  try {
+    const events = [
+      { type: 'user/message', seq: 1, data: { message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } } },
+      { type: 'assistant/message', seq: 2, data: { message: { role: 'assistant', content: [{ type: 'text', text: 'yo' }] } } },
+    ];
+    const session = { id: 'sess-snap', snapshotEvents: () => events };
+    assert.equal(readSessionEvents(session).length, 2);
+    assert.equal(sessionIdOf(session), 'sess-snap');
+    // 无 snapshotEvents 时退回 eventsSnapshot
+    assert.equal(readSessionEvents({ eventsSnapshot: events }).length, 2);
+    assert.equal(readSessionEvents({}).length, 0);
+  } finally { t.cleanup(); }
+});
+
+function stubTickerLlm(counter) {
+  return {
+    async prepareCall() {
+      if (counter) counter.n += 1;
+      return { stream() { return (async function* () {
+        yield { type: 'text-delta', index: 0, text: '## 重要事实\n- x\n## 事情经过\n- y' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })(); } };
+    },
+  };
+}
+
+test('ticker.notifyTurn:未摘要消息数达到阈值才摘要,并刷新今日', async () => {
+  const t = tempRoot();
+  try {
+    const low = { id: 'sess-low', snapshotEvents: () => [
+      { type: 'user/message', seq: 1, data: { role: 'user', content: [{ type: 'text', text: '只有一条' }] } },
+    ] };
+    const session = { id: 'sess-turn', snapshotEvents: () => [
+      { type: 'user/message', seq: 1, data: { role: 'user', content: [{ type: 'text', text: '你好' }] } },
+      { type: 'assistant/message', seq: 2, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '在' }] } } },
+    ] };
+    const c = { get: (n) => (n === 'agents' ? { list: () => [{ session }] } : n === 'llm' ? stubTickerLlm() : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 2, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
+    assert.equal(engine.notifyTurn(low), null); // 1 条 < 阈值 2,不触发
+    const p = engine.notifyTurn(session);
+    assert.ok(p && typeof p.then === 'function');
+    await p;
+    assert.equal(readSummary(t.paths, 'sess-turn').cursorSeq, 2);
+    assert.match(readFileSync(t.paths.memoryMd, 'utf8'), /## 今天/);
+  } finally { t.cleanup(); }
+});
+
+test('ticker:每日任务基线只建立一次,同日不重复', async () => {
+  const t = tempRoot();
+  try {
+    const c = { get: (n) => (n === 'agents' ? { list: () => [] } : n === 'llm' ? stubTickerLlm() : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 5, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
+    await engine.tick();
+    assert.ok(existsSync(join(t.paths.stateDir, 'daily-state.json')));
+    const again = await engine.runDailyJob();
+    assert.equal(again.skipped, true);
+    assert.equal(again.reason, 'already_done');
+  } finally { t.cleanup(); }
+});
+
+test('ticker:没有新摘要时不调用模型(不再每 tick 全量重编)', async () => {
+  const t = tempRoot();
+  try {
+    const counter = { n: 0 };
+    const session = { id: 'sess-clean', snapshotEvents: () => [
+      { type: 'user/message', seq: 1, data: { message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } } },
+    ] };
+    const c = { get: (n) => (n === 'agents' ? { list: () => [{ session }] } : n === 'llm' ? stubTickerLlm(counter) : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 10, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
+    const res = await engine.tick();
+    assert.equal(res.summarized, 0);
+    assert.equal(res.todayCompiled, false);
+    assert.equal(counter.n, 0); // 未达阈值 + 无摘要 → 完全不调用 LLM
+  } finally { t.cleanup(); }
+});
+
+test('shiftLogicalDate:逻辑日前后位移', () => {
+  assert.equal(shiftLogicalDate('2026-11-30', -1), '2026-11-29');
+  assert.equal(shiftLogicalDate('2026-12-01', -1), '2026-11-30');
+});
+
+test('ticker.runDailyJob:先蒸馏昨日草稿再清空 today(跨日顺序修复)', async () => {
+  const t = tempRoot();
+  try {
+    mkdirSync(t.paths.memoryDir, { recursive: true });
+    writeFileSync(t.paths.todayMd, '昨天的最终草稿');
+    const today = logicalDateOf();
+    const yesterday = shiftLogicalDate(today, -1);
+    mkdirSync(t.paths.stateDir, { recursive: true });
+    writeFileSync(join(t.paths.stateDir, 'daily-state.json'), JSON.stringify({
+      schemaVersion: 1, logicalDate: yesterday, lastDailyJobDate: yesterday, completedSteps: {},
+    }));
+    const c = { get: (n) => (n === 'agents' ? { list: () => [] } : n === 'llm' ? stubTickerLlm() : null) };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 10, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
+    const res = await engine.runDailyJob();
+    assert.equal(res.completed, true);
+    assert.ok(existsSync(join(t.paths.dailyDir, yesterday + '.md')), '昨日日记应落盘');
+    assert.equal(readFileSync(t.paths.todayMd, 'utf8').trim(), '', '今日段应被清空交给新一天');
+    const state = JSON.parse(readFileSync(join(t.paths.stateDir, 'daily-state.json'), 'utf8'));
+    assert.equal(state.lastDailyJobDate, today);
+  } finally { t.cleanup(); }
+});
+
+
+// ── 经验库:真实事件形状 / 工具 / 注入 ─────────────────────
+
+test('extractConversationMessages:兼容 DSH 真实事件形状(user 消息 data 即消息本体)', () => {
+  const events = [
+    { type: 'user/message', seq: 3, time: 1700000000000, data: { role: 'user', content: [{ type: 'text', text: '你好' }] } },
+    { type: 'assistant/message', seq: 5, time: 1700000001000, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '在的' }, { type: 'tool-call' }] } } },
+    { type: 'system/message', seq: 1, data: { role: 'system', content: [{ type: 'text', text: 'sys' }] } },
+  ];
+  const msgs = extractConversationMessages(events);
+  assert.equal(msgs.length, 2);
+  assert.deepEqual(msgs.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(msgs[0].text, '你好');
+  assert.equal(msgs[1].text, '在的');
+  assert.equal(msgs[0].seq, 3);
+  assert.equal(msgs[1].seq, 5);
+});
+
+test('experience:recordExperienceEntry 追加/去重/分类索引', () => {
+  const t = tempRoot();
+  try {
+    const first = recordExperienceEntry(t.paths, '工具习惯', '删除文件前先确认绝对路径');
+    assert.equal(first.added, true);
+    const dup = recordExperienceEntry(t.paths, '工具习惯', '删除文件前先确认绝对路径');
+    assert.equal(dup.added, false);
+    recordExperienceEntry(t.paths, '回复风格', '先给结论再解释');
+
+    const cats = readCategories(t.paths);
+    assert.equal(cats.length, 2);
+    assert.ok(findExperienceCategory(t.paths, '工具习惯'));
+    const index = readExperienceIndex(t.paths);
+    assert.match(index, /工具习惯/);
+    assert.match(index, /experience\//);
+
+    // 危险分类名被拒绝
+    assert.throws(() => recordExperienceEntry(t.paths, '../evil', 'x'), /invalid experience category/);
+  } finally { t.cleanup(); }
+});
+
+test('experience 工具:recall 无参返回索引、带参返回分类、record 可写入', async () => {
+  const t = tempRoot();
+  try {
+    const tools = createExperienceTools(t.paths);
+    assert.deepEqual(tools.map((x) => x.name), ['recall_experience', 'record_experience']);
+
+    // 空库
+    const empty = await tools[0].execute({});
+    assert.match(empty.text, /暂无内容/);
+
+    const rec = await tools[1].execute({ category: '调试', content: '先复现再修根因' });
+    assert.match(rec.text, /已记录经验/);
+    const dup = await tools[1].execute({ category: '调试', content: '先复现再修根因' });
+    assert.match(dup.text, /已存在/);
+
+    const idx = await tools[0].execute({});
+    assert.match(idx.text, /调试/);
+    const one = await tools[0].execute({ category: '调试' });
+    assert.match(one.text, /先复现再修根因/);
+    const missing = await tools[0].execute({ category: '不存在' });
+    assert.match(missing.text, /未找到/);
+
+    // render 输出为纯文本
+    const rendered = tools[1].output.render({}, rec);
+    assert.equal(rendered[0].type, 'text');
+    assert.match(rendered[0].text, /已记录经验/);
+  } finally { t.cleanup(); }
+});
+
+test('experience 注入文本:包含使用规则与分类索引', () => {
+  const text = buildExperiencePromptText({ categories: [{ name: '前端', entries: ['用 flex'] }, { name: '空类', entries: [] }] });
+  assert.match(text, /经验库使用规则/);
+  assert.match(text, /recall_experience/);
+  assert.match(text, /record_experience/);
+  assert.match(text, /前端/);
+  assert.doesNotMatch(text, /空类/);
+  // 无分类也返回规则
+  assert.match(buildExperiencePromptText({ categories: [] }), /经验库使用规则/);
+});
+
+test('buildState:带 tickerRef 时输出运行状态', () => {
+  const t = tempRoot();
+  try {
+    const cfg = normalizeConfig({});
+    const withEngine = buildState(t.paths, cfg, { engine: { getHealth: () => ({ lastSuccessAt: '2026-11-30T00:00:00Z' }) } });
+    assert.equal(withEngine.ticker.ready, true);
+    assert.equal(withEngine.ticker.health.lastSuccessAt, '2026-11-30T00:00:00Z');
+    const noEngine = buildState(t.paths, cfg);
+    assert.equal(noEngine.ticker.ready, false);
+  } finally { t.cleanup(); }
+});
+
+test('ticker:优先通过 sessions 服务取会话(agents 缺失也能跑)', async () => {
+  const t = tempRoot();
+  try {
+    const session = { id: 'sess-svc', snapshotEvents: () => [
+      { type: 'user/message', seq: 1, data: { role: 'user', content: [{ type: 'text', text: 'hi' }] } },
+      { type: 'assistant/message', seq: 2, data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'yo' }] } } },
+    ] };
+    const c = { get(n) { return n === 'sessions' ? { list: () => [session] } : n === 'llm' ? stubTickerLlm() : null; } };
+    const engine = createMemoryTicker(c, { provider: 'p', model: 'm', turnsPerSummary: 1, dailyWindowDays: 6, memoryEnabled: true, autoCompile: true }, t.paths);
+    const res = await engine.tick();
+    assert.equal(res.summarized, 1);
+    assert.ok(readSummary(t.paths, 'sess-svc'));
+  } finally { t.cleanup(); }
+});
+
+// ── S3 同步:删除传播 / 孤儿对象回收(prune) ───────────────
+
+function memStore2() {
+  const m = new Map();
+  return {
+    _m: m,
+    async get(k) { return m.has(k) ? Buffer.from(m.get(k)) : null; },
+    async put(k, b) { m.set(k, Buffer.from(b)); },
+    async head(k) { return m.has(k); },
+    async delete(k) { return m.delete(k); },
+    async list(prefix) { return [...m.keys()].filter((k) => !prefix || k.startsWith(prefix)).map((k) => ({ key: k, size: m.get(k).length })); },
+  };
+}
+function sha256hexText(t) { return createHash('sha256').update(Buffer.from(t)).digest('hex'); }
+
+test('signRequest:带查询参数(ListObjectsV2)时 URL 与规范查询正确', () => {
+  const cfg = { endpoint: 'https://s3.example.com', bucket: 'bk', region: 'us-east-1', accessKey: 'AK', secretKey: 'SK', pathStyle: true };
+  const s = signRequest(cfg, 'GET', '', Buffer.alloc(0), new Date('2026-11-30T00:00:00Z'), { 'list-type': '2', prefix: 'hana/objects/' });
+  assert.match(s.url, /\?list-type=2&prefix=hana%2Fobjects%2F$/);
+  assert.match(s.authorization, /^AWS4-HMAC-SHA256 Credential=AK\/20261130/);
+});
+
+test('sync prune:删除未被索引引用的孤儿对象,保留被引用的', async () => {
+  const t = tempRoot();
+  const store = memStore2();
+  try {
+    mkdirSync(t.paths.memoryDir, { recursive: true });
+    writeFileSync(join(t.paths.memoryDir, 'memory.md'), 'A1');
+    const e = createSyncEngine(t.paths, store, 'hana');
+    await e.push();
+    // 手工塞一个孤儿对象(模拟旧版本/历史遗留)
+    store._m.set('hana/objects/deadbeef', Buffer.from('old'));
+    const r = await e.prune();
+    assert.equal(r.deleted, 1);
+    assert.ok(r.kept >= 1);
+    assert.equal(store._m.has('hana/objects/deadbeef'), false);
+  } finally { t.cleanup(); }
+});
+
+test('sync push:文件改版后自动回收旧对象,不无限累积', async () => {
+  const t = tempRoot();
+  const store = memStore2();
+  try {
+    mkdirSync(t.paths.memoryDir, { recursive: true });
+    writeFileSync(join(t.paths.memoryDir, 'memory.md'), 'v1');
+    const e = createSyncEngine(t.paths, store, 'hana');
+    const h1 = sha256hexText('v1');
+    await e.push();
+    assert.ok(store._m.has('hana/objects/' + h1));
+    writeFileSync(join(t.paths.memoryDir, 'memory.md'), 'v2');
+    const h2 = sha256hexText('v2');
+    const pushed = await e.push();
+    assert.equal(pushed.pruned, 1);
+    assert.equal(store._m.has('hana/objects/' + h1), false, '旧版本对象应被回收');
+    assert.ok(store._m.has('hana/objects/' + h2), '新版本对象应存在');
+  } finally { t.cleanup(); }
+});
+
+test('sync:删除文件并 push 后,远端索引移除该文件,对象被回收', async () => {
+  const t = tempRoot();
+  const store = memStore2();
+  try {
+    mkdirSync(join(t.paths.memoryDir), { recursive: true });
+    writeFileSync(join(t.paths.memoryDir, 'memory.md'), 'keep');
+    writeFileSync(join(t.paths.memoryDir, 'facts.md'), 'gone');
+    const e = createSyncEngine(t.paths, store, 'hana');
+    await e.push();
+    const hGone = sha256hexText('gone');
+    assert.ok(store._m.has('hana/objects/' + hGone));
+    unlinkSync(join(t.paths.memoryDir, 'facts.md'));
+    const pushed = await e.push();
+    assert.equal(pushed.removed, 1);
+    assert.equal(store._m.has('hana/objects/' + hGone), false, '被删文件的 blob 应被回收');
+    const idx = await e.readRemoteIndex();
+    assert.equal(Boolean(idx.files['memory/facts.md']), false);
+  } finally { t.cleanup(); }
+});
+
+test('S3 list:解析 ListObjectsV2 XML 并自动翻页', async () => {
+  const cfg = { endpoint: 'https://s3.example.com', bucket: 'bk', region: 'us-east-1', accessKey: 'AK', secretKey: 'SK', pathStyle: true };
+  const store = createS3Store(cfg);
+  const origFetch = global.fetch;
+  const calls = [];
+  global.fetch = async (url) => {
+    calls.push(url);
+    const xml = calls.length === 1
+      ? '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken><Contents><Key>hana/objects/aaa</Key><Size>3</Size></Contents></ListBucketResult>'
+      : '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>hana/objects/bbb</Key><Size>5</Size></Contents></ListBucketResult>';
+    return { ok: true, status: 200, text: async () => xml };
+  };
+  try {
+    const items = await store.list('hana/objects/');
+    assert.deepEqual(items.map((x) => x.key).sort(), ['hana/objects/aaa', 'hana/objects/bbb']);
+    assert.ok(calls[0].includes('list-type=2'));
+    assert.ok(calls[0].includes('prefix=hana%2Fobjects%2F'));
+    assert.ok(calls[1].includes('continuation-token=tok2'));
+  } finally { global.fetch = origFetch; }
+});
+
+test('startMemoryTicker:优先使用注入后的宿主 ctx 定时器', () => {
+  const t = tempRoot();
+  try {
+    const calls = { timeout: 0, interval: 0 };
+    const scoped = {
+      get() { return { list: () => [] }; },
+      on() { return () => {}; },
+      setTimeout() { calls.timeout += 1; return () => {}; },
+      setInterval() { calls.interval += 1; return () => {}; },
+      effect(fn) { return fn(); },
+    };
+    const config = { provider: 'p', model: 'm', turnsPerSummary: 3, memoryEnabled: true, autoCompile: true, dailyWindowDays: 6, tickIntervalSeconds: 60 };
+    const dispose = startMemoryTicker(scoped, config, t.paths);
+    assert.ok(calls.timeout >= 1, '应通过 ctx.setTimeout 调度启动补跑');
+    assert.ok(calls.interval >= 1, '应通过 ctx.setInterval 调度轮询');
+    dispose();
+  } finally { t.cleanup(); }
+});
+
+test('callText:max-tokens 截断不作为失败,返回已产出文本', async () => {
+  const llm = { async prepareCall() { return { stream() { return (async function* () { yield { type: 'text-delta', index: 0, text: '部分输出' }; yield { type: 'finish', reason: { kind: 'max-tokens' } }; })(); } }; } };
+  const out = await callText(llm, { provider: 'p', model: 'm', prompt: 'x' });
+  assert.equal(out, '部分输出');
 });

@@ -1,8 +1,8 @@
 {
   "name": "dsh-hana",
-  "version": "0.1.3",
+  "version": "0.1.8",
   "dshDev": "v3",
-  "description": "Port of OpenHanako's layered long-term memory and interactive cards (showcard) to DeepSeek Harness.",
+  "description": "hana经验与记忆：移植自 OpenHanako 的分层长期记忆 + 经验库（recall/record_experience 工具）；showcard 卡片已拆到独立插件 dsh-hana-cards。",
   "icon": "./icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -17,7 +17,7 @@
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
-    "PLAN.md",
+    "assets/*",
     "README.md",
     "README_EN.md",
     "CHANGELOG.md",
@@ -36,14 +36,23 @@
     "node": "^22.19.0 || >=24"
   },
   "scripts": {
-    "test": "node --test test/verify.mjs"
+    "test": "node --test test/verify.mjs test/cleanup.test.mjs"
   },
   "keywords": [
     "deepseek-harness",
     "dsh",
     "dsh-plugin",
     "memory",
-    "showcard"
+    "experience",
+    "hana"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hayou2002/dsh-hana.git"
+  },
+  "homepage": "https://github.com/hayou2002/dsh-hana#readme",
+  "bugs": {
+    "url": "https://github.com/hayou2002/dsh-hana/issues"
+  },
   "license": "MIT"
 }
