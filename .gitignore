@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .tmp/
+preview/
 *.log
 logs/
 .DS_Store
